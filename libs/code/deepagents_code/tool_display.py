@@ -96,6 +96,40 @@ def _sanitize_display_value(value: object, *, max_length: int = MAX_ARG_LENGTH) 
     return display
 
 
+def _summarize_code_snippet(value: object, *, max_length: int = MAX_ARG_LENGTH) -> str:
+    """Collapse a multi-line code snippet into a compact single-line summary.
+
+    Tool-call widgets render on a single line, so a multi-line snippet must not
+    leak its embedded newlines — doing so dumps the whole blob inline as a wall
+    of text. The first non-blank line is shown (sanitized and truncated), and a
+    ``(+N more)`` indicator is appended when further lines were collapsed so the
+    user still sees how much code is hidden.
+
+    Args:
+        value: The raw code snippet to summarize.
+        max_length: Maximum display length for the representative line.
+
+    Returns:
+        A sanitized, single-line summary safe for inline display.
+    """
+    raw = str(value)
+    sanitized = strip_dangerous_unicode(raw)
+    lines = sanitized.splitlines()
+    # Use the first non-blank line as the representative summary, falling back to
+    # the first line when every line is blank.
+    first_line = next(
+        (line for line in lines if line.strip()),
+        lines[0] if lines else "",
+    )
+    summary = truncate_value(first_line.strip(), max_length)
+    hidden_lines = len(lines) - 1
+    if hidden_lines > 0:
+        summary += f" (+{hidden_lines} more)"
+    if sanitized != raw:
+        summary += _HIDDEN_CHAR_MARKER
+    return summary
+
+
 def _format_scope_path(
     path_value: object,
     abbreviate: Callable[[str], str],
@@ -219,10 +253,11 @@ def format_tool_display(tool_name: str, tool_args: dict) -> str:
             return f'{prefix} {tool_name}("{command}")'
 
     elif tool_name == "js_eval":
-        # JS interpreter: show the first line of the snippet, truncated.
+        # JS interpreter: show a compact one-line summary of the snippet so a
+        # multi-line blob doesn't spill its raw newlines across the widget.
         code = tool_args.get("code")
         if isinstance(code, str) and code.strip():
-            snippet = _sanitize_display_value(code, max_length=120)
+            snippet = _summarize_code_snippet(code, max_length=120)
             return f'{prefix} {tool_name}("{snippet}")'
         return f"{prefix} {tool_name}()"
 

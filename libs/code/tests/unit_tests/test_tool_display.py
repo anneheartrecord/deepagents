@@ -291,6 +291,50 @@ class TestFormatToolDisplay:
         result = format_tool_display("execute", {"command": "ls", "timeout": "abc"})
         assert "timeout" not in result
 
+    # --- js_eval ---
+
+    def test_js_eval_single_line(self) -> None:
+        result = format_tool_display("js_eval", {"code": "console.log(1)"})
+        assert 'js_eval("console.log(1)")' in result
+        assert "more)" not in result
+
+    def test_js_eval_multiline_collapses_to_one_line(self) -> None:
+        # A multi-line snippet must not leak its embedded newlines into the
+        # one-line widget; only the first line is shown plus a hidden-lines count.
+        code = "const x = 1;\nconst y = 2;\nconsole.log(x + y);"
+        result = format_tool_display("js_eval", {"code": code})
+        assert "const x = 1;" in result
+        assert "\n" not in result
+        assert "(+2 more)" in result
+        assert "const y = 2;" not in result
+
+    def test_js_eval_skips_leading_blank_lines(self) -> None:
+        code = "\n\nconst ready = true;\nrun();"
+        result = format_tool_display("js_eval", {"code": code})
+        assert "const ready = true;" in result
+        assert "\n" not in result
+        # 4 physical lines total -> 3 collapsed beyond the representative line
+        assert "(+3 more)" in result
+
+    def test_js_eval_long_first_line_truncated(self) -> None:
+        result = format_tool_display("js_eval", {"code": "x" * 200})
+        assert _ELLIPSIS in result
+
+    def test_js_eval_no_code(self) -> None:
+        result = format_tool_display("js_eval", {})
+        assert result.endswith("js_eval()")
+
+    def test_js_eval_blank_code(self) -> None:
+        result = format_tool_display("js_eval", {"code": "   \n  "})
+        assert result.endswith("js_eval()")
+
+    def test_js_eval_strips_dangerous_unicode(self) -> None:
+        # zero-width space embedded in a multi-line snippet
+        code = "const a = 1\u200b;\nconst b = 2;"
+        result = format_tool_display("js_eval", {"code": code})
+        assert _HIDDEN_CHAR_MARKER in result
+        assert "\n" not in result
+
     # --- ls ---
 
     def test_ls_with_path(self) -> None:
