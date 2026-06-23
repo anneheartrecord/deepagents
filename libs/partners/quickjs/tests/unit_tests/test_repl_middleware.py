@@ -28,6 +28,7 @@ from quickjs_rs import Runtime, ThreadWorker
 from langchain_quickjs import CodeInterpreterMiddleware
 from langchain_quickjs._format import format_outcome
 from langchain_quickjs._repl import _clear_exception_references, _Registry, _ThreadREPL
+from langchain_quickjs._snapshot import decode_snapshot_payload
 from langchain_quickjs._subagent import _runtime_with_response_format
 
 if TYPE_CHECKING:
@@ -755,7 +756,8 @@ def test_after_agent_evicts_current_thread_slot() -> None:
         # First write (no prior snapshot) is a full anchor record.
         kind, blob = update["_quickjs_snapshot_payload"]
         assert kind == "snap"
-        assert isinstance(blob, bytes)
+        assert isinstance(blob, str)
+        assert decode_snapshot_payload(blob)
         assert mw._fallback_thread_id not in mw._registry._slots
     finally:
         mw._registry.close()
@@ -772,7 +774,8 @@ async def test_aafter_agent_evicts_current_thread_slot() -> None:
         assert isinstance(update, dict)
         kind, blob = update["_quickjs_snapshot_payload"]
         assert kind == "snap"
-        assert isinstance(blob, bytes)
+        assert isinstance(blob, str)
+        assert decode_snapshot_payload(blob)
         assert mw._fallback_thread_id not in mw._registry._slots
     finally:
         mw._registry.close()

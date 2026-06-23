@@ -41,7 +41,11 @@ from langchain_quickjs._ptc import (
     render_ptc_prompt,
 )
 from langchain_quickjs._repl import _Registry
-from langchain_quickjs._snapshot import encode_snapshot, replay_snapshot_chain
+from langchain_quickjs._snapshot import (
+    decode_snapshot_payload,
+    encode_snapshot,
+    replay_snapshot_chain,
+)
 from langchain_quickjs._subagent import find_subagent_task_tool
 
 logger = logging.getLogger(__name__)
@@ -60,7 +64,7 @@ class REPLState(AgentState):
 
     _quickjs_snapshot_payload: NotRequired[
         Annotated[
-            bytes,
+            str,
             DeltaChannel(replay_snapshot_chain),
             PrivateStateAttr,
         ]
@@ -351,10 +355,13 @@ class CodeInterpreterMiddleware(AgentMiddleware[REPLState, ContextT, ResponseT])
         payload = state.get("_quickjs_snapshot_payload")
         if not payload:
             return None
+        snapshot = decode_snapshot_payload(payload)
+        if not snapshot:
+            return {"_quickjs_snapshot_payload": None}
         thread_id = _resolve_thread_id(self._fallback_thread_id)
         repl = self._registry.get(thread_id)
         try:
-            repl.restore_snapshot(payload, inject_globals=True)
+            repl.restore_snapshot(snapshot, inject_globals=True)
         except Exception:  # noqa: BLE001  # best-effort restore path
             logger.warning(
                 "Failed to restore QuickJS snapshot for thread_id=%s",
@@ -375,10 +382,13 @@ class CodeInterpreterMiddleware(AgentMiddleware[REPLState, ContextT, ResponseT])
         payload = state.get("_quickjs_snapshot_payload")
         if not payload:
             return None
+        snapshot = decode_snapshot_payload(payload)
+        if not snapshot:
+            return {"_quickjs_snapshot_payload": None}
         thread_id = _resolve_thread_id(self._fallback_thread_id)
         repl = self._registry.get(thread_id)
         try:
-            await repl.arestore_snapshot(payload, inject_globals=True)
+            await repl.arestore_snapshot(snapshot, inject_globals=True)
         except Exception:  # noqa: BLE001  # best-effort restore path
             logger.warning(
                 "Failed to restore QuickJS snapshot for thread_id=%s",
@@ -513,7 +523,7 @@ class CodeInterpreterMiddleware(AgentMiddleware[REPLState, ContextT, ResponseT])
         repl = self._registry.get_if_exists(thread_id)
         if repl is None:
             return None
-        prior = state.get("_quickjs_snapshot_payload") or b""
+        prior = decode_snapshot_payload(state.get("_quickjs_snapshot_payload"))
         update: dict[str, Any]
         try:
             update = self._snapshot_update(
@@ -547,7 +557,7 @@ class CodeInterpreterMiddleware(AgentMiddleware[REPLState, ContextT, ResponseT])
         repl = self._registry.get_if_exists(thread_id)
         if repl is None:
             return None
-        prior = state.get("_quickjs_snapshot_payload") or b""
+        prior = decode_snapshot_payload(state.get("_quickjs_snapshot_payload"))
         update: dict[str, Any]
         try:
             update = self._snapshot_update(

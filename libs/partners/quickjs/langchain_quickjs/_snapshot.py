@@ -10,20 +10,21 @@ binary diff (``bsdiff4``) between successive snapshots is tiny (~200 B-1 KB vs
 1.4 MB, a ~1000x reduction). We therefore store a *patch chain* on a
 ``DeltaChannel``: each turn writes one record describing the delta from the
 previous snapshot, and the channel's bulk reducer (:func:`replay_snapshot_chain`)
-replays the chain back into the full snapshot bytes on reconstruction.
+replays the chain back into the full snapshot on reconstruction.
 
 A write is one of these records, a plain ``(kind, blob)`` 2-tuple of primitives
 (the serializer round-trips it as a list, so the reducer accepts either). The
 kind is a bare string so the record serializes through msgpack with no
 custom/unregistered type:
 
-    ("snap",  full_snapshot_bytes)  -- anchor; ignores the running base
-    ("patch", bsdiff4_patch_bytes)  -- delta applied to the running base
-    ("clear", b"")                  -- reset the running base to empty
+    ("snap",  base64_snapshot_text)  -- anchor; ignores the running base
+    ("patch", base64_patch_text)     -- delta applied to the running base
+    ("clear", "")                    -- reset the running base to empty
 """
 
 from __future__ import annotations
 
+import base64
 import logging
 from typing import TYPE_CHECKING
 
@@ -37,8 +38,52 @@ logger = logging.getLogger(__name__)
 SNAP = "snap"
 PATCH = "patch"
 CLEAR = "clear"
+SNAPSHOT_PAYLOAD_PREFIX = "base64:"
 
-SnapshotRecord = tuple[str, bytes]
+SnapshotRecord = tuple[str, str]
+
+
+def encode_snapshot_payload(payload: bytes) -> str:
+    """Encode binary snapshot data as JSON-safe text.
+
+    Args:
+        payload: Binary QuickJS snapshot or bsdiff patch bytes.
+
+    Returns:
+        A prefixed base64 string safe to expose in graph state JSON.
+    """
+    encoded = base64.b64encode(payload).decode("ascii")
+    return f"{SNAPSHOT_PAYLOAD_PREFIX}{encoded}"
+
+
+def _decode_prefixed_snapshot_payload(value: str) -> bytes | None:
+    """Decode a prefixed snapshot payload, preserving valid empty bytes."""
+    if not value.startswith(SNAPSHOT_PAYLOAD_PREFIX):
+        return None
+    encoded = value.removeprefix(SNAPSHOT_PAYLOAD_PREFIX)
+    try:
+        return base64.b64decode(encoded.encode("ascii"), validate=True)
+    except Exception:  # noqa: BLE001  # corrupt state should fail closed
+        logger.warning("Failed to decode QuickJS snapshot payload", exc_info=True)
+        return None
+
+
+def decode_snapshot_payload(value: object) -> bytes:
+    """Decode a JSON-safe or legacy snapshot payload into bytes.
+
+    Args:
+        value: New prefixed base64 text, or legacy raw bytes from older
+            checkpoints.
+
+    Returns:
+        The original binary payload, or ``b""`` when the value is empty or
+        cannot be decoded.
+    """
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if not isinstance(value, str) or not value:
+        return b""
+    return _decode_prefixed_snapshot_payload(value) or b""
 
 
 def coerce_record(write: object) -> tuple[str, bytes] | None:
@@ -52,20 +97,29 @@ def coerce_record(write: object) -> tuple[str, bytes] | None:
         return (CLEAR, b"")
     if isinstance(write, (tuple, list)) and len(write) == 2:  # noqa: PLR2004
         kind, blob = write
-        if isinstance(kind, str) and isinstance(blob, (bytes, bytearray)):
+        if not isinstance(kind, str):
+            return None
+        if kind == CLEAR:
+            return (kind, b"")
+        if isinstance(blob, (bytes, bytearray)):
             return (kind, bytes(blob))
+        if isinstance(blob, str):
+            decoded = _decode_prefixed_snapshot_payload(blob)
+            if decoded is not None:
+                return (kind, decoded)
     return None
 
 
 def replay_snapshot_chain(
-    state: bytes | None,
+    state: object,
     writes: Sequence[object],
-) -> bytes:
+) -> str:
     """Bulk ``DeltaChannel`` reducer that replays a snapshot patch chain.
 
-    ``state`` is the fully materialized snapshot bytes reconstructed so far
-    (``b""`` for an empty channel); ``writes`` is the ordered sequence of
-    records to fold in. Returns the new materialized full snapshot bytes.
+    ``state`` is the fully materialized snapshot reconstructed so far
+    (``b""`` or ``""`` for an empty channel); ``writes`` is the ordered
+    sequence of records to fold in. Returns the new materialized full snapshot
+    as JSON-safe base64 text.
 
     Folding is left-to-right and deterministic:
       * ``("snap", blob)``  -> base becomes ``blob`` (anchor; prior base ignored)
@@ -78,8 +132,7 @@ def replay_snapshot_chain(
     randomness, or clock reads), so it is safe to re-run on every reconstruction
     or time-travel replay.
     """
-    base = state if isinstance(state, (bytes, bytearray)) else b""
-    base = bytes(base)
+    base = decode_snapshot_payload(state)
     for write in writes:
         record = coerce_record(write)
         if record is None:
@@ -91,7 +144,7 @@ def replay_snapshot_chain(
             base = bsdiff4.patch(base, blob)
         elif kind == CLEAR:
             base = b""
-    return base
+    return encode_snapshot_payload(base) if base else ""
 
 
 def encode_snapshot(payload: bytes, prior: bytes) -> SnapshotRecord:
@@ -109,7 +162,7 @@ def encode_snapshot(payload: bytes, prior: bytes) -> SnapshotRecord:
       * ``("patch", diff)`` otherwise.
     """
     if not prior:
-        return (SNAP, payload)
+        return (SNAP, encode_snapshot_payload(payload))
     try:
         patch = bsdiff4.diff(prior, payload)
     except Exception:  # noqa: BLE001  # never let diffing break the turn
@@ -117,9 +170,9 @@ def encode_snapshot(payload: bytes, prior: bytes) -> SnapshotRecord:
             "Failed to diff QuickJS snapshot; storing full anchor",
             exc_info=True,
         )
-        return (SNAP, payload)
+        return (SNAP, encode_snapshot_payload(payload))
     # A patch only pays off when it is smaller than re-anchoring; otherwise
     # store the full snapshot so the chain stays compact and self-healing.
     if len(patch) >= len(payload):
-        return (SNAP, payload)
-    return (PATCH, patch)
+        return (SNAP, encode_snapshot_payload(payload))
+    return (PATCH, encode_snapshot_payload(patch))

@@ -20,7 +20,13 @@ from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import Field
 
 from langchain_quickjs import CodeInterpreterMiddleware
-from langchain_quickjs._snapshot import coerce_record, replay_snapshot_chain
+from langchain_quickjs._snapshot import (
+    coerce_record,
+    replay_snapshot_chain,
+)
+from langchain_quickjs._snapshot import (
+    decode_snapshot_payload as decode_payload,
+)
 
 if TYPE_CHECKING:
     from langchain_core.messages import BaseMessage
@@ -187,7 +193,7 @@ def test_replay_chain_reconstructs_latest_snapshot() -> None:
     """Folding the full record chain yields the final snapshot bytes."""
     snaps = _make_snapshots()
     chain = _build_chain(snaps)
-    assert replay_snapshot_chain(b"", chain) == snaps[-1]
+    assert decode_payload(replay_snapshot_chain(b"", chain)) == snaps[-1]
 
 
 def test_replay_chain_is_associative() -> None:
@@ -203,6 +209,7 @@ def test_replay_chain_is_associative() -> None:
         left = replay_snapshot_chain(b"", chain[:split])
         combined = replay_snapshot_chain(left, chain[split:])
         assert combined == whole
+    assert decode_payload(whole) == snaps[-1]
 
 
 def test_replay_chain_patch_subset_uses_materialized_base() -> None:
@@ -217,19 +224,19 @@ def test_replay_chain_patch_subset_uses_materialized_base() -> None:
     # Materialize through the first anchor only, then replay the remaining
     # patches on top of that full-bytes base.
     anchor_base = replay_snapshot_chain(b"", chain[:1])
-    assert anchor_base == snaps[0]
+    assert decode_payload(anchor_base) == snaps[0]
     result = replay_snapshot_chain(anchor_base, chain[1:])
-    assert result == snaps[-1]
+    assert decode_payload(result) == snaps[-1]
 
 
 def test_replay_chain_clear_resets_base() -> None:
     """A ``clear`` record (None write) drops the running base to empty."""
     snaps = _make_snapshots()
     chain = _build_chain(snaps)
-    assert replay_snapshot_chain(b"", [*chain, ("clear", b"")]) == b""
+    assert replay_snapshot_chain(b"", [*chain, ("clear", b"")]) == ""
     # A fresh anchor after a clear re-establishes state.
     rebuilt = replay_snapshot_chain(b"", [*chain, ("clear", b""), ("snap", snaps[0])])
-    assert rebuilt == snaps[0]
+    assert decode_payload(rebuilt) == snaps[0]
 
 
 def test_replay_chain_anchor_resets_chain() -> None:
@@ -237,7 +244,7 @@ def test_replay_chain_anchor_resets_chain() -> None:
     snaps = _make_snapshots()
     other = b"completely-different-bytes" * 10
     result = replay_snapshot_chain(snaps[2], [("snap", other)])
-    assert result == other
+    assert decode_payload(result) == other
 
 
 def test_coerce_record_accepts_tuple_list_and_none() -> None:
@@ -261,7 +268,7 @@ def test_replay_chain_skips_unrecognized_records() -> None:
     chain = _build_chain(snaps)
     noisy = [chain[0], 42, ("bogus",), chain[1], None, ("snap", snaps[0])]
     # Folds: snap s0, skip, skip, patch->s1, clear->b"", snap->s0.
-    assert replay_snapshot_chain(b"", noisy) == snaps[0]
+    assert decode_payload(replay_snapshot_chain(b"", noisy)) == snaps[0]
 
 
 def test_snapshot_update_first_write_is_anchor() -> None:
@@ -269,7 +276,9 @@ def test_snapshot_update_first_write_is_anchor() -> None:
     mw = CodeInterpreterMiddleware()
     try:
         update = mw._snapshot_update(payload=b"hello-world", prior=b"", thread_id="t")
-        assert update == {"_quickjs_snapshot_payload": ("snap", b"hello-world")}
+        kind, blob = update["_quickjs_snapshot_payload"]
+        assert kind == "snap"
+        assert decode_payload(blob) == b"hello-world"
     finally:
         mw._registry.close()
 
@@ -281,11 +290,12 @@ def test_snapshot_update_subsequent_write_is_patch() -> None:
         snaps = _make_snapshots()
         update = mw._snapshot_update(payload=snaps[1], prior=snaps[0], thread_id="t")
         kind, blob = update["_quickjs_snapshot_payload"]
+        patch = decode_payload(blob)
         assert kind == "patch"
         # The patch is dramatically smaller than the full snapshot.
-        assert len(blob) < len(snaps[1])
+        assert len(patch) < len(snaps[1])
         # And it reconstructs the new snapshot exactly.
-        assert bsdiff4.patch(snaps[0], blob) == snaps[1]
+        assert bsdiff4.patch(snaps[0], patch) == snaps[1]
     finally:
         mw._registry.close()
 
@@ -299,7 +309,9 @@ def test_snapshot_update_falls_back_to_anchor_when_patch_not_smaller() -> None:
         prior = b"abcd"
         payload = b"wxyz1234"
         update = mw._snapshot_update(payload=payload, prior=prior, thread_id="t")
-        assert update == {"_quickjs_snapshot_payload": ("snap", payload)}
+        kind, blob = update["_quickjs_snapshot_payload"]
+        assert kind == "snap"
+        assert decode_payload(blob) == payload
     finally:
         mw._registry.close()
 
@@ -431,11 +443,11 @@ def test_delta_channel_bounds_checkpoint_blob_growth() -> None:
     blob_bytes = _snapshot_blob_bytes(saver)
     writes_bytes = _snapshot_writes_bytes(saver)
 
-    # The materialized snapshot is full bytes (reducer coalesced the chain).
+    # The materialized snapshot is JSON-safe text (reducer coalesced the chain).
     state = agent.get_state(config)
     payload = state.values.get("_quickjs_snapshot_payload")
-    assert isinstance(payload, bytes)
-    one_snapshot = len(payload)
+    assert isinstance(payload, str)
+    one_snapshot = len(decode_payload(payload))
     assert one_snapshot > 1000  # a real, non-trivial heap snapshot
 
     # DeltaChannel never writes the channel into the blob store.
@@ -475,10 +487,10 @@ def test_delta_channel_resume_from_history_reconstructs_state() -> None:
     agent.invoke({"messages": [HumanMessage(content="resumed-1")]}, mid.config)
     final = agent.invoke({"messages": [HumanMessage(content="resumed-2")]}, config)
 
-    # State still materializes to full snapshot bytes after the fork.
+    # State still materializes to JSON-safe text after the fork.
     payload = agent.get_state(config).values.get("_quickjs_snapshot_payload")
-    assert isinstance(payload, bytes)
-    assert len(payload) > 1000
+    assert isinstance(payload, str)
+    assert len(decode_payload(payload)) > 1000
     assert any(getattr(m, "content", None) == "done" for m in final["messages"])
 
 
