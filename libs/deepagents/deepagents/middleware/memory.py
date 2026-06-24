@@ -55,8 +55,9 @@ without exposing them to the model.
 from __future__ import annotations
 
 import logging
+import posixpath
 import re
-from typing import TYPE_CHECKING, Annotated, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Annotated, Literal, NotRequired, Protocol, TypedDict, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -77,12 +78,39 @@ from langchain.agents.middleware.types import (
 )
 from langchain.tools import ToolRuntime
 from langchain_anthropic import ChatAnthropic
-from langchain_core.messages import ContentBlock, SystemMessage
+from langchain_core.messages import ContentBlock, HumanMessage, SystemMessage
 
 from deepagents.backends.protocol import _resolve_backend
 from deepagents.middleware._utils import append_to_system_message
 
 logger = logging.getLogger(__name__)
+
+
+# Semantic search ranks the whole namespace; source-prefix filtering happens
+# afterward. Over-fetch a bounded multiple of `memory_top_k` so in-scope hits
+# aren't starved when out-of-scope keys rank highly. Heuristic, not exhaustive:
+# if more than this many out-of-scope hits outrank every in-scope one, some are
+# missed — acceptable for a prompt-memory shortlist.
+_SEMANTIC_OVERFETCH = 5
+_SEMANTIC_MIN_FETCH = 25
+
+
+@runtime_checkable
+class SupportsMemorySearch(Protocol):
+    """Backends that can rank stored memory by relevance to a query.
+
+    `StoreBackend` implements this on top of `BaseStore.search`. Backends that
+    don't (e.g. `StateBackend`) cause `MemoryMiddleware` to fall back to
+    key-based loading when `memory_retrieval="semantic"` is requested.
+    """
+
+    def search_memory(self, query: str, *, limit: int) -> list[tuple[str, str]]:
+        """Return up to `limit` `(key, content)` memory hits, most relevant first."""
+        ...
+
+    async def asearch_memory(self, query: str, *, limit: int) -> list[tuple[str, str]]:
+        """Async version of `search_memory`."""
+        ...
 
 
 class MemoryState(AgentState):
@@ -194,6 +222,8 @@ class MemoryMiddleware(AgentMiddleware[MemoryState, ContextT, ResponseT]):
         sources: list[str],
         add_cache_control: bool = False,
         system_prompt: str | None = MEMORY_SYSTEM_PROMPT,
+        memory_retrieval: Literal["all", "semantic"] = "all",
+        memory_top_k: int = 5,
     ) -> None:
         """Initialize the memory middleware.
 
@@ -208,6 +238,12 @@ class MemoryMiddleware(AgentMiddleware[MemoryState, ContextT, ResponseT]):
                 Display names are automatically derived from the paths.
 
                 Sources are loaded in order.
+
+                In `memory_retrieval="semantic"` mode the sources are not
+                downloaded individually; instead the backend's namespace is
+                searched and only matches whose path falls under one of the
+                sources (used as an allow-list of files / directory prefixes)
+                are loaded.
             add_cache_control: If `True`, tag the last system-message
                 content block with `cache_control: {"type": "ephemeral"}`
                 when the request model is `ChatAnthropic`.
@@ -224,11 +260,21 @@ class MemoryMiddleware(AgentMiddleware[MemoryState, ContextT, ResponseT]):
                 `{agent_memory}` slot for runtime memory substitution. Pass
                 `None` to skip appending entirely (memory is still loaded
                 into `state["memory_contents"]`).
+            memory_retrieval: How memory is selected.
+
+                - `"all"` (default): load every source whole via key lookup
+                  (`store.get` / `download_files`). Preserves prior behavior.
+                - `"semantic"`: search the backend's namespace for the items
+                  most relevant to the latest user message and load only the
+                  top `memory_top_k`. Requires a backend implementing
+                  `SupportsMemorySearch` (e.g. `StoreBackend`); other backends
+                  fall back to `"all"` with a warning.
+            memory_top_k: Maximum number of items to load in `"semantic"` mode.
 
         Raises:
             TypeError: If `system_prompt` is not `str` or `None`.
             ValueError: If `system_prompt` is a string missing the
-                `{agent_memory}` format slot.
+                `{agent_memory}` format slot, or `memory_top_k < 1`.
         """
         if system_prompt is not None:
             if not isinstance(system_prompt, str):
@@ -237,10 +283,18 @@ class MemoryMiddleware(AgentMiddleware[MemoryState, ContextT, ResponseT]):
             if "{agent_memory}" not in system_prompt:
                 msg = "system_prompt must contain the `{agent_memory}` format slot"
                 raise ValueError(msg)
+        if memory_retrieval not in ("all", "semantic"):
+            msg = f"memory_retrieval must be 'all' or 'semantic', got {memory_retrieval!r}"
+            raise ValueError(msg)
+        if memory_top_k < 1:
+            msg = f"memory_top_k must be >= 1, got {memory_top_k}"
+            raise ValueError(msg)
         self._backend = backend
         self.sources = sources
         self._add_cache_control = add_cache_control
         self.system_prompt = system_prompt
+        self.memory_retrieval = memory_retrieval
+        self.memory_top_k = memory_top_k
 
     def _get_backend(self, state: MemoryState, runtime: Runtime, config: RunnableConfig) -> BackendProtocol:
         """Resolve backend from instance or factory.
@@ -283,8 +337,13 @@ class MemoryMiddleware(AgentMiddleware[MemoryState, ContextT, ResponseT]):
         if not contents:
             return template.format(agent_memory="(No memory loaded)")
 
+        # In "all" mode, render in the configured source order. In "semantic"
+        # mode the keys are store items (not `sources`), already in relevance
+        # order — iterate them directly.
+        keys = self.sources if self.memory_retrieval == "all" else list(contents)
+
         sections = []
-        for path in self.sources:
+        for path in keys:
             raw = contents.get(path)
             if not raw:
                 continue
@@ -299,6 +358,93 @@ class MemoryMiddleware(AgentMiddleware[MemoryState, ContextT, ResponseT]):
 
         memory_body = "\n\n".join(sections)
         return template.format(agent_memory=memory_body)
+
+    @staticmethod
+    def _latest_query(state: MemoryState) -> str | None:
+        """Extract the most recent user message text to use as a search query.
+
+        Args:
+            state: Current agent state.
+
+        Returns:
+            The text of the latest `HumanMessage`, or `None` when there is no
+            human turn to retrieve against.
+        """
+        for message in reversed(state.get("messages", [])):
+            if isinstance(message, HumanMessage):
+                # `.text` is a str property covering both plain-string and
+                # block-style content; fall back to `content` defensively.
+                text = message.text
+                if not isinstance(text, str):
+                    content = message.content
+                    text = content if isinstance(content, str) else str(content)
+                return text.strip() or None
+        return None
+
+    def _within_sources(self, key: str) -> bool:
+        """Whether a store key falls under one of the configured `sources`.
+
+        Keeps semantic results scoped to `sources` (an allow-list) rather than
+        the whole backend namespace, so unrelated stored files can't leak into
+        the prompt. A source matches the path itself or anything beneath it as
+        a directory prefix.
+
+        Paths are normalized first (resolving `.`/`..`), so a traversal key like
+        `/memories/../private.md` does not match the `/memories/` source.
+
+        Args:
+            key: Store item key (a file path).
+
+        Returns:
+            `True` if `key` is covered by a configured source.
+        """
+        norm_key = posixpath.normpath(key)
+        for source in self.sources:
+            norm_source = posixpath.normpath(source)
+            if norm_key == norm_source or norm_key.startswith(norm_source + "/"):
+                return True
+        return False
+
+    def _scoped_top_k(self, hits: list[tuple[str, str]]) -> dict[str, str]:
+        """Keep relevance-ordered hits that are in-scope, up to `memory_top_k`.
+
+        Args:
+            hits: `(key, content)` pairs from the backend, most relevant first.
+
+        Returns:
+            Mapping of in-scope keys to content, capped at `memory_top_k`.
+        """
+        contents: dict[str, str] = {}
+        for key, text in hits:
+            if self._within_sources(key):
+                contents[key] = text
+                if len(contents) >= self.memory_top_k:
+                    break
+        return contents
+
+    @property
+    def _semantic_fetch_limit(self) -> int:
+        """Number of raw hits to request before source filtering and trimming."""
+        return max(self.memory_top_k * _SEMANTIC_OVERFETCH, _SEMANTIC_MIN_FETCH)
+
+    def _search_backend(self, backend: BackendProtocol) -> SupportsMemorySearch | None:
+        """Return the backend if semantic retrieval is requested and supported.
+
+        Returns `None` for `"all"` mode, or logs a warning and returns `None`
+        (so the caller falls back to key-based loading) when `"semantic"` is
+        requested but the backend can't search.
+        """
+        if self.memory_retrieval != "semantic":
+            return None
+        if not isinstance(backend, SupportsMemorySearch):
+            logger.warning(
+                "memory_retrieval='semantic' requires a search-capable backend "
+                "(e.g. StoreBackend); %s does not support it. Falling back to "
+                "key-based loading.",
+                type(backend).__name__,
+            )
+            return None
+        return backend
 
     def before_agent(self, state: MemoryState, runtime: Runtime, config: RunnableConfig) -> MemoryStateUpdate | None:  # ty: ignore[invalid-method-override]
         """Load memory content before agent execution (synchronous).
@@ -320,6 +466,14 @@ class MemoryMiddleware(AgentMiddleware[MemoryState, ContextT, ResponseT]):
 
         backend = self._get_backend(state, runtime, config)
         contents: dict[str, str] = {}
+
+        search_backend = self._search_backend(backend)
+        if search_backend is not None:
+            query = self._latest_query(state)
+            if query is not None:
+                hits = search_backend.search_memory(query, limit=self._semantic_fetch_limit)
+                contents = self._scoped_top_k(hits)
+            return MemoryStateUpdate(memory_contents=contents)
 
         results = backend.download_files(list(self.sources))
         for path, response in zip(self.sources, results, strict=True):
@@ -354,6 +508,14 @@ class MemoryMiddleware(AgentMiddleware[MemoryState, ContextT, ResponseT]):
 
         backend = self._get_backend(state, runtime, config)
         contents: dict[str, str] = {}
+
+        search_backend = self._search_backend(backend)
+        if search_backend is not None:
+            query = self._latest_query(state)
+            if query is not None:
+                hits = await search_backend.asearch_memory(query, limit=self._semantic_fetch_limit)
+                contents = self._scoped_top_k(hits)
+            return MemoryStateUpdate(memory_contents=contents)
 
         results = await backend.adownload_files(list(self.sources))
         for path, response in zip(self.sources, results, strict=True):

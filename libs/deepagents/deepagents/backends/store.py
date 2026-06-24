@@ -2,7 +2,7 @@
 
 import base64
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, cast
 
@@ -809,3 +809,53 @@ class StoreBackend(BackendProtocol):
             responses.append(FileDownloadResponse(path=path, content=content_bytes, error=None))
 
         return responses
+
+    def _memory_hits_from_items(self, items: Sequence[Item]) -> list[tuple[str, str]]:
+        """Convert store items into `(key, text)` memory hits.
+
+        Skips items that don't decode to utf-8 text (e.g. base64 binary blobs),
+        since only text is useful as system-prompt memory.
+
+        Args:
+            items: Store items returned by a search, in relevance order.
+
+        Returns:
+            List of `(item_key, content)` pairs, preserving input order.
+        """
+        hits: list[tuple[str, str]] = []
+        for item in items:
+            try:
+                file_data = self._convert_store_item_to_file_data(item)
+            except (ValueError, TypeError):
+                continue
+            if file_data.get("encoding", "utf-8") != "utf-8":
+                continue
+            hits.append((item.key, file_data["content"]))
+        return hits
+
+    def search_memory(self, query: str, *, limit: int = 5) -> list[tuple[str, str]]:
+        """Relevance-search stored memory in this backend's namespace.
+
+        Wraps `BaseStore.search(namespace, query=...)`. When the store has a
+        search index configured (`langgraph.json` `store.index` or
+        `InMemoryStore(index=...)`), results are ranked by semantic similarity;
+        otherwise the store falls back to its default ordering.
+
+        Args:
+            query: Natural-language query to rank memory against.
+            limit: Maximum number of items to return.
+
+        Returns:
+            Up to `limit` `(item_key, content)` pairs, most relevant first.
+        """
+        store = self._get_store()
+        namespace = self._get_namespace()
+        items = store.search(namespace, query=query, limit=limit)
+        return self._memory_hits_from_items(items)
+
+    async def asearch_memory(self, query: str, *, limit: int = 5) -> list[tuple[str, str]]:
+        """Async version of `search_memory`."""
+        store = self._get_store()
+        namespace = self._get_namespace()
+        items = await store.asearch(namespace, query=query, limit=limit)
+        return self._memory_hits_from_items(items)
